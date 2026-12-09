@@ -7,8 +7,9 @@ workflow prints only lines that start with JARVIS_DIAG and discards the rest.
 
 Retries cover transient network errors, HTTP 5xx, HTTP 429, and Tradier's
 sandbox quota response (HTTP 400 with a "Quota Violation" body, not 429).
-POST is retried only when the server rejected the call (quota / 429 / 408),
-so a close order is not sent twice.
+Supabase reads and writes also retry HTTP 500-599, including Cloudflare
+526, with a total backoff under 30 seconds. Tradier order POSTs are not
+retried on 5xx, so a paper close is not sent twice.
 """
 
 from __future__ import annotations
@@ -45,6 +46,8 @@ _TRANSIENT_EXC = {
     "ChunkedEncodingError",
 }
 _RETRY_STATUS = {408, 429, 500, 502, 503, 504}
+# Cloudflare 52x is in this range. Sum is 26s, under the 30s budget.
+_STORAGE_BACKOFF = (2.0, 4.0, 8.0, 12.0)
 
 
 def sanitize(text: str) -> str:
@@ -196,6 +199,24 @@ def _transient_exception(method: str, exc: BaseException) -> bool:
     return type(exc).__name__ in _TRANSIENT_EXC
 
 
+def _is_storage_url(url: str) -> bool:
+    """Supabase PostgREST or Storage, including a custom domain.
+
+    The project URL is whatever SUPABASE_URL is set to. The client appends
+    ``/rest/v1/jarvis_files`` and does not rewrite the host. A custom domain
+    still has that path. Tradier paths are ``/v1/...`` and do not match.
+    """
+    try:
+        parts = urlsplit(url)
+    except Exception:
+        return False
+    host = (parts.netloc or "").lower()
+    path = parts.path or ""
+    if "supabase.co" in host or "supabase.com" in host:
+        return True
+    return "/rest/v1/" in path or "/storage/v1/" in path
+
+
 def _retry_status(method: str, response: Any) -> bool:
     status = getattr(response, "status_code", None)
     if is_quota(response):
@@ -206,6 +227,15 @@ def _retry_status(method: str, response: Any) -> bool:
     if method.upper() == "GET" and status in _RETRY_STATUS:
         return True
     return False
+
+
+def _storage_5xx(url: str, response: Any) -> bool:
+    status = getattr(response, "status_code", None)
+    return (
+        _is_storage_url(url)
+        and isinstance(status, int)
+        and 500 <= status <= 599
+    )
 
 
 def call_with_retries(
@@ -220,17 +250,24 @@ def call_with_retries(
     """Call ``send`` until it returns a non-retryable response or attempts run out."""
     delay = 0.5
     last_response = None
-    for attempt in range(attempts):
+    storage_try = 0
+    attempt = 0
+    while True:
+        attempt += 1
         try:
             response = send()
         except Exception as exc:
-            if not _transient_exception(method, exc) or attempt >= attempts - 1:
+            if not _transient_exception(method, exc) or attempt >= attempts:
                 raise
             sleep(min(delay, _MAX_WAIT_SECONDS))
             delay = min(delay * 2, _MAX_WAIT_SECONDS)
             continue
         last_response = response
-        if _retry_status(method, response) and attempt < attempts - 1:
+        if _storage_5xx(url, response) and storage_try < len(_STORAGE_BACKOFF):
+            sleep(_STORAGE_BACKOFF[storage_try])
+            storage_try += 1
+            continue
+        if _retry_status(method, response) and attempt < attempts:
             sleep(_retry_after(response, delay, now))
             delay = min(delay * 2, _MAX_WAIT_SECONDS)
             continue
@@ -241,7 +278,6 @@ def call_with_retries(
                 f"{safe_target(method, url)} failed with HTTP 400 (quota)."
             )
         return response
-    return last_response
 
 
 def install_http_retries() -> None:
@@ -293,10 +329,10 @@ def _execute(job: str, load_config: Callable, cloud_jobs: Any, storage: Any) -> 
             raise
         state["step"] = STEP_STORAGE
         store = storage.install()
-        store_ready = False
-        if job in {"alerts", "autostop"} and store is not None:
-            store.read("data/cloud_scan_slot.txt")
-            store_ready = True
+        # cloud_scan_slot.txt only records which scan window already ran.
+        # alerts and autostop do not need it, so a Cloudflare 526 on that
+        # file must not abort them. The hosted journal is what they use.
+        store_ready = store is not None
         _guard_sync(cloud_jobs, job, state, store_ready=store_ready)
         # alerts/autostop next enter broker sync. scan stays on the storage
         # step so a later journal error is not reported as a config failure.

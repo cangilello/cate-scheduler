@@ -9,6 +9,7 @@ from scripts.cloud_job_guard import (
     STEP_STORAGE,
     STEP_SYNC,
     STEP_TOKEN,
+    _STORAGE_BACKOFF,
     call_with_retries,
     classify,
     diagnostic_line,
@@ -180,6 +181,61 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(response.status_code, 401)
         self.assertEqual(calls["n"], 1)
 
+    def test_supabase_526_retries_reads_and_writes_under_30s(self):
+        calls = {"n": 0}
+        waits = []
+
+        def send():
+            calls["n"] += 1
+            if calls["n"] < 5:
+                return _Response(526, "<html>cloudflare</html>")
+            return _Response(200, "[]")
+
+        response = call_with_retries(
+            send,
+            "GET",
+            "https://abc.supabase.co/rest/v1/jarvis_files",
+            sleep=waits.append,
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(calls["n"], 5)
+        self.assertEqual(tuple(waits), _STORAGE_BACKOFF)
+        self.assertLessEqual(sum(waits), 30)
+
+        custom = {"n": 0}
+
+        def custom_send():
+            custom["n"] += 1
+            if custom["n"] == 1:
+                return _Response(526, "origin ssl")
+            return _Response(200, "[]")
+
+        custom_waits = []
+        ok = call_with_retries(
+            custom_send,
+            "POST",
+            "https://db.example.com/rest/v1/rpc/jarvis_write",
+            sleep=custom_waits.append,
+        )
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(custom_waits, [2.0])
+
+    def test_tradier_order_post_526_is_not_retried(self):
+        calls = {"n": 0}
+
+        def send():
+            calls["n"] += 1
+            return _Response(526, "no")
+
+        response = call_with_retries(
+            send,
+            "POST",
+            "https://sandbox.tradier.com/v1/accounts/VA1/orders",
+            sleep=lambda _s: None,
+        )
+        self.assertEqual(response.status_code, 526)
+        self.assertEqual(calls["n"], 1)
+
     def test_connection_error_retries_get_only(self):
         calls = {"n": 0}
 
@@ -251,7 +307,7 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("fatal=0", buf.getvalue())
         self.assertIn('step="Tradier sync"', buf.getvalue())
-        self.assertEqual(storage.install().reads, 1)
+        self.assertEqual(storage.install().reads, 0)
 
     def test_auth_failure_is_fatal(self):
         load, jobs, storage = _mods(
@@ -269,15 +325,30 @@ class ExecuteTests(unittest.TestCase):
         self.assertIn("fatal=1", buf.getvalue())
         self.assertNotIn("Traceback", buf.getvalue())
 
-    def test_storage_failure_is_fatal(self):
+    def test_journal_storage_failure_is_fatal(self):
         load, jobs, storage = _mods(
-            store=_Store(error=RuntimeError("No pude usar el almacén para data/cloud_scan_slot.txt (HTTP 503).")),
+            sync_error=RuntimeError(
+                "No pude usar el almacén para data/paper_orders.csv (HTTP 503)."
+            ),
+            store=_Store(),
         )
         buf = io.StringIO()
         with redirect_stdout(buf):
             code = _execute("alerts", load, jobs, storage)
         self.assertEqual(code, 1)
         self.assertIn('step="Supabase storage connect"', buf.getvalue())
+
+    def test_scan_slot_526_does_not_abort_autostop(self):
+        store = _Store(error=RuntimeError(
+            "No pude usar el almacén para data/cloud_scan_slot.txt (HTTP 526)."
+        ))
+        load, jobs, storage = _mods(store=store)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = _execute("autostop", load, jobs, storage)
+        self.assertEqual(code, 0)
+        self.assertEqual(store.reads, 0)
+        self.assertNotIn("JARVIS_DIAG", buf.getvalue())
 
     def test_missing_token_is_token_check(self):
         load, jobs, storage = _mods(config_error=RuntimeError("TRADIER_API_TOKEN is not set."))
