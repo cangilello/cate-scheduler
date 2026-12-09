@@ -1,5 +1,5 @@
 # Public scheduler for cangilello/jarvis-options-trading (branch jarvis-original-con-clave).
-# Job output is suppressed because this repo's logs are public.
+# Logs are public. The guard prints one JARVIS_DIAG line; everything else is discarded.
 name: Jarvis cloud jobs
 
 on:
@@ -24,8 +24,10 @@ on:
 permissions:
   contents: read
 
+# One group for the whole workflow. alerts and autostop both sync the paper
+# journal, so they must not run at the same time.
 concurrency:
-  group: jarvis-cloud-${{ github.job }}
+  group: jarvis-cloud
   cancel-in-progress: false
 
 jobs:
@@ -37,22 +39,27 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           repository: cangilello/jarvis-options-trading
           ref: jarvis-original-con-clave
           ssh-key: ${{ secrets.JARVIS_DEPLOY_KEY }}
           persist-credentials: false
+          path: jarvis
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -q -r requirements.txt > /dev/null 2>&1 || { echo "pip install failed"; exit 1; }
-      - name: Run autostop (output suppressed; logs are public)
+      - working-directory: jarvis
+        run: pip install -q -r requirements.txt > /dev/null 2>&1 || { echo "pip install failed"; exit 1; }
+      - name: Run autostop (public log is one sanitized line)
+        working-directory: jarvis
         run: |
           set +e
-          python -m src.cloud_jobs autostop > /dev/null 2>&1
+          python "$GITHUB_WORKSPACE/scripts/cloud_job_guard.py" autostop >"$RUNNER_TEMP/cloud-job.out" 2>&1
           rc=$?
-          if [ $rc -eq 0 ]; then echo "autostop: SUCCESS"; else echo "autostop: FAILED (exit $rc)"; fi
-          exit $rc
+          grep -E '^JARVIS_DIAG ' "$RUNNER_TEMP/cloud-job.out" || true
+          if [ "$rc" -eq 0 ]; then echo "autostop: SUCCESS"; else echo "autostop: FAILED (exit $rc)"; fi
+          exit "$rc"
         env:
           TRADIER_API_TOKEN: ${{ secrets.TRADIER_API_TOKEN }}
           TRADIER_BASE_URL: ${{ secrets.TRADIER_BASE_URL }}
@@ -67,22 +74,27 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           repository: cangilello/jarvis-options-trading
           ref: jarvis-original-con-clave
           ssh-key: ${{ secrets.JARVIS_DEPLOY_KEY }}
           persist-credentials: false
+          path: jarvis
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -q -r requirements.txt > /dev/null 2>&1 || { echo "pip install failed"; exit 1; }
-      - name: Run alerts (output suppressed; logs are public)
+      - working-directory: jarvis
+        run: pip install -q -r requirements.txt > /dev/null 2>&1 || { echo "pip install failed"; exit 1; }
+      - name: Run alerts (public log is one sanitized line)
+        working-directory: jarvis
         run: |
           set +e
-          python -m src.cloud_jobs alerts > /dev/null 2>&1
+          python "$GITHUB_WORKSPACE/scripts/cloud_job_guard.py" alerts >"$RUNNER_TEMP/cloud-job.out" 2>&1
           rc=$?
-          if [ $rc -eq 0 ]; then echo "alerts: SUCCESS"; else echo "alerts: FAILED (exit $rc)"; fi
-          exit $rc
+          grep -E '^JARVIS_DIAG ' "$RUNNER_TEMP/cloud-job.out" || true
+          if [ "$rc" -eq 0 ]; then echo "alerts: SUCCESS"; else echo "alerts: FAILED (exit $rc)"; fi
+          exit "$rc"
         env:
           TRADIER_API_TOKEN: ${{ secrets.TRADIER_API_TOKEN }}
           TRADIER_BASE_URL: ${{ secrets.TRADIER_BASE_URL }}
@@ -106,22 +118,27 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           repository: cangilello/jarvis-options-trading
           ref: jarvis-original-con-clave
           ssh-key: ${{ secrets.JARVIS_DEPLOY_KEY }}
           persist-credentials: false
+          path: jarvis
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -q -r requirements.txt > /dev/null 2>&1 || { echo "pip install failed"; exit 1; }
-      - name: Run scan (output suppressed; logs are public)
+      - working-directory: jarvis
+        run: pip install -q -r requirements.txt > /dev/null 2>&1 || { echo "pip install failed"; exit 1; }
+      - name: Run scan (public log is one sanitized line)
+        working-directory: jarvis
         run: |
           set +e
-          python -m src.cloud_jobs scan > /dev/null 2>&1
+          python "$GITHUB_WORKSPACE/scripts/cloud_job_guard.py" scan >"$RUNNER_TEMP/cloud-job.out" 2>&1
           rc=$?
-          if [ $rc -eq 0 ]; then echo "scan: SUCCESS"; else echo "scan: FAILED (exit $rc)"; fi
-          exit $rc
+          grep -E '^JARVIS_DIAG ' "$RUNNER_TEMP/cloud-job.out" || true
+          if [ "$rc" -eq 0 ]; then echo "scan: SUCCESS"; else echo "scan: FAILED (exit $rc)"; fi
+          exit "$rc"
         env:
           TRADIER_API_TOKEN: ${{ secrets.TRADIER_API_TOKEN }}
           TRADIER_BASE_URL: ${{ secrets.TRADIER_BASE_URL }}
