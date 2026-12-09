@@ -1,0 +1,333 @@
+"""Run a Jarvis cloud job and print one sanitized status line.
+
+The trading code is checked out from the private repo at job time. This
+wrapper is what the public workflow executes. Public Actions logs must not
+contain tokens, keys, credential URLs, or brokerage account ids. The
+workflow prints only lines that start with JARVIS_DIAG and discards the rest.
+
+Retries cover transient network errors, HTTP 5xx, HTTP 429, and Tradier's
+sandbox quota response (HTTP 400 with a "Quota Violation" body, not 429).
+POST is retried only when the server rejected the call (quota / 429 / 408),
+so a close order is not sent twice.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+import time
+from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
+
+PREFIX = "JARVIS_DIAG"
+STEP_CONFIG = "config load"
+STEP_TOKEN = "Tradier sandbox token check"
+STEP_STORAGE = "Supabase storage connect"
+STEP_SYNC = "Tradier sync"
+STEPS = (STEP_CONFIG, STEP_TOKEN, STEP_STORAGE, STEP_SYNC)
+
+_ATTEMPTS = 4
+_MAX_WAIT_SECONDS = 20.0
+_SECRET_ENV = (
+    "TRADIER_API_TOKEN",
+    "SUPABASE_SECRET_KEY",
+    "SUPABASE_SERVICE_ROLE_KEY",
+    "ALERT_SMTP_PASSWORD",
+    "ALERT_WEBHOOK_URL",
+    "ALERT_SMTP_USER",
+)
+_TRANSIENT_EXC = {
+    "ConnectionError",
+    "Timeout",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "ChunkedEncodingError",
+}
+_RETRY_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+def sanitize(text: str) -> str:
+    """One short line with secrets and account ids removed."""
+    cleaned = str(text).replace("\r", " ").replace("\n", " ").replace('"', "'")
+    for name in _SECRET_ENV:
+        value = os.environ.get(name, "")
+        if len(value) >= 4:
+            cleaned = cleaned.replace(value, "[redacted]")
+    cleaned = re.sub(r"(https?://)[^/\s:@]+:[^/\s@]+@", r"\1", cleaned, flags=re.I)
+    cleaned = re.sub(
+        r"(?i)([?&](?:access_token|token|api_key|apikey|key|secret|password|auth)=)[^&\s]+",
+        r"\1[redacted]",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [redacted]", cleaned)
+    cleaned = re.sub(
+        r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+        "[redacted]",
+        cleaned,
+    )
+    cleaned = re.sub(r"(/accounts/)[^/\s]+", r"\1[redacted]", cleaned, flags=re.I)
+    cleaned = re.sub(
+        r"(?i)(account(?:[\s_-]*number)?\s*[:=]\s*)['\"]?[A-Za-z0-9]+",
+        r"\1[redacted]",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"\b(?=[A-Za-z0-9_+\-/]*[A-Za-z])(?=[A-Za-z0-9_+\-/]*\d)[A-Za-z0-9_+\-/]{32,}\b",
+        "[redacted]",
+        cleaned,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > 180:
+        cleaned = cleaned[:177] + "..."
+    return cleaned
+
+
+def _exc_name(exc: BaseException) -> str:
+    name = type(exc).__name__
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,40}", name):
+        return name
+    return "Exception"
+
+
+def diagnostic_line(job: str, step: str, exc: BaseException, *, fatal: bool) -> str:
+    if step not in STEPS:
+        step = STEP_CONFIG
+    flag = "1" if fatal else "0"
+    msg = sanitize(str(exc))
+    return (
+        f'{PREFIX} job={job} step="{step}" exc={_exc_name(exc)} '
+        f'fatal={flag} msg="{msg}"'
+    )
+
+
+def emit(job: str, step: str, exc: BaseException, *, fatal: bool) -> None:
+    print(diagnostic_line(job, step, exc, fatal=fatal), flush=True)
+
+
+def classify(step: str, exc: BaseException) -> str:
+    """Map an exception onto one of the four public failure steps."""
+    text = str(exc)
+    low = text.lower()
+    if "almacén" in text or "almacen" in low:
+        return STEP_STORAGE
+    tokenish = (
+        "TRADIER_API_TOKEN" in text
+        or "could not resolve a sandbox account number" in low
+        or "not the sandbox" in low
+        or "must point at the tradier sandbox" in low
+        or bool(re.search(r"HTTP (401|403)\b", text))
+    )
+    if tokenish:
+        return STEP_TOKEN
+    if step in STEPS:
+        return step
+    return STEP_CONFIG
+
+
+def _body_prefix(response: Any) -> str:
+    text = getattr(response, "text", "")
+    if not isinstance(text, str):
+        return ""
+    return text[:240]
+
+
+def is_quota(response: Any) -> bool:
+    status = getattr(response, "status_code", None)
+    if status == 429:
+        return True
+    if status != 400:
+        return False
+    return "quota violation" in _body_prefix(response).lower()
+
+
+def safe_target(method: str, url: str) -> str:
+    """Service and path only. Host, userinfo, query, and account id are dropped."""
+    try:
+        parts = urlsplit(url)
+        path = parts.path or "/"
+        host = (parts.netloc or "").lower()
+    except Exception:
+        path = "/"
+        host = ""
+    path = re.sub(r"/accounts/[^/]+", "/accounts/[redacted]", path, flags=re.I)
+    if "tradier" in host:
+        service = "tradier"
+    elif "supabase" in host:
+        service = "supabase"
+    else:
+        service = "upstream"
+    return f"{method.upper()} {service} {path}"
+
+
+def _quota_wait(response: Any, fallback: float, now: Callable[[], float]) -> float:
+    match = re.search(r"Expires\s+(\d{10,16})", _body_prefix(response))
+    if not match:
+        return min(max(fallback, 0.25), _MAX_WAIT_SECONDS)
+    stamp = int(match.group(1))
+    # Tradier sends epoch milliseconds. A 10-digit value is already seconds.
+    expiry = stamp / 1000.0 if stamp > 10_000_000_000 else float(stamp)
+    delay = expiry - now()
+    if delay <= 0:
+        delay = fallback
+    return min(max(delay, 0.25), _MAX_WAIT_SECONDS)
+
+
+def _retry_after(response: Any, fallback: float, now: Callable[[], float]) -> float:
+    if is_quota(response):
+        return _quota_wait(response, fallback, now)
+    header = ""
+    headers = getattr(response, "headers", None) or {}
+    try:
+        header = str(headers.get("Retry-After") or headers.get("retry-after") or "")
+    except Exception:
+        header = ""
+    try:
+        seconds = float(header)
+    except (TypeError, ValueError):
+        seconds = fallback
+    return min(max(seconds, 0.25), _MAX_WAIT_SECONDS)
+
+
+def _transient_exception(method: str, exc: BaseException) -> bool:
+    # POST retries are unsafe: a timeout may mean the order was accepted.
+    if method.upper() != "GET":
+        return False
+    return type(exc).__name__ in _TRANSIENT_EXC
+
+
+def _retry_status(method: str, response: Any) -> bool:
+    status = getattr(response, "status_code", None)
+    if is_quota(response):
+        # Rejected before the call ran, including POST.
+        return True
+    if status == 408 or status == 429:
+        return True
+    if method.upper() == "GET" and status in _RETRY_STATUS:
+        return True
+    return False
+
+
+def call_with_retries(
+    send: Callable[[], Any],
+    method: str,
+    url: str,
+    *,
+    attempts: int = _ATTEMPTS,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.time,
+) -> Any:
+    """Call ``send`` until it returns a non-retryable response or attempts run out."""
+    delay = 0.5
+    last_response = None
+    for attempt in range(attempts):
+        try:
+            response = send()
+        except Exception as exc:
+            if not _transient_exception(method, exc) or attempt >= attempts - 1:
+                raise
+            sleep(min(delay, _MAX_WAIT_SECONDS))
+            delay = min(delay * 2, _MAX_WAIT_SECONDS)
+            continue
+        last_response = response
+        if _retry_status(method, response) and attempt < attempts - 1:
+            sleep(_retry_after(response, delay, now))
+            delay = min(delay * 2, _MAX_WAIT_SECONDS)
+            continue
+        if is_quota(response):
+            # Do not return the body. Callers would otherwise format a path
+            # that contains the brokerage account id.
+            raise RuntimeError(
+                f"{safe_target(method, url)} failed with HTTP 400 (quota)."
+            )
+        return response
+    return last_response
+
+
+def install_http_retries() -> None:
+    """Patch requests so every Session call uses ``call_with_retries``."""
+    import requests
+
+    original = requests.Session.request
+    if getattr(original, "_jarvis_retry", False):
+        return
+
+    def request(self, method, url, *args, **kwargs):  # type: ignore[no-untyped-def]
+        def send():
+            return original(self, method, url, *args, **kwargs)
+
+        return call_with_retries(send, str(method), str(url))
+
+    request._jarvis_retry = True  # type: ignore[attr-defined]
+    requests.Session.request = request  # type: ignore[method-assign]
+
+
+def _guard_sync(cloud_jobs: Any, job: str, state: dict, *, store_ready: bool) -> None:
+    original = cloud_jobs._sync
+
+    def wrapped(broker: Any) -> Any:
+        state["step"] = STEP_SYNC
+        try:
+            return original(broker)
+        except Exception as exc:
+            kind = classify(STEP_SYNC, exc)
+            # Auth and storage failures are fatal. A Tradier sync failure is
+            # non-fatal only when the hosted journal already answered, matching
+            # the dashboard (the stored positions can still be managed).
+            if kind != STEP_SYNC or not store_ready:
+                state["step"] = kind
+                raise
+            emit(job, STEP_SYNC, exc, fatal=False)
+            return None
+
+    cloud_jobs._sync = wrapped
+
+
+def _execute(job: str, load_config: Callable, cloud_jobs: Any, storage: Any) -> int:
+    state = {"step": STEP_CONFIG}
+    try:
+        try:
+            load_config()
+        except Exception as exc:
+            state["step"] = classify(STEP_CONFIG, exc)
+            raise
+        state["step"] = STEP_STORAGE
+        store = storage.install()
+        store_ready = False
+        if job in {"alerts", "autostop"} and store is not None:
+            store.read("data/cloud_scan_slot.txt")
+            store_ready = True
+        _guard_sync(cloud_jobs, job, state, store_ready=store_ready)
+        state["step"] = STEP_SYNC if job in {"alerts", "autostop"} else STEP_CONFIG
+        result = cloud_jobs.main([job])
+        return int(result or 0)
+    except Exception as exc:
+        emit(job, classify(state["step"], exc), exc, fatal=True)
+        return 1
+
+
+def execute(job: str) -> int:
+    if job not in {"autostop", "alerts", "scan"}:
+        print("uso: python scripts/cloud_job_guard.py autostop|alerts|scan", file=sys.stderr)
+        return 2
+    sys.path.insert(0, os.getcwd())
+    try:
+        install_http_retries()
+        from src.config import load_config
+        from src import cloud_jobs, storage
+    except Exception as exc:
+        emit(job, STEP_CONFIG, exc, fatal=True)
+        return 1
+    return _execute(job, load_config, cloud_jobs, storage)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        print("uso: python scripts/cloud_job_guard.py autostop|alerts|scan", file=sys.stderr)
+        return 2
+    return execute(args[0])
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())
