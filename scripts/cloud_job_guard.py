@@ -298,7 +298,10 @@ def _execute(job: str, load_config: Callable, cloud_jobs: Any, storage: Any) -> 
             store.read("data/cloud_scan_slot.txt")
             store_ready = True
         _guard_sync(cloud_jobs, job, state, store_ready=store_ready)
-        state["step"] = STEP_SYNC if job in {"alerts", "autostop"} else STEP_CONFIG
+        # alerts/autostop next enter broker sync. scan stays on the storage
+        # step so a later journal error is not reported as a config failure.
+        if job in {"alerts", "autostop"}:
+            state["step"] = STEP_SYNC
         result = cloud_jobs.main([job])
         return int(result or 0)
     except Exception as exc:
