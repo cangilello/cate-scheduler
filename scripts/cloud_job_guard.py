@@ -10,6 +10,11 @@ sandbox quota response (HTTP 400 with a "Quota Violation" body, not 429).
 Supabase reads and writes also retry HTTP 500-599, including Cloudflare
 526, with a total backoff under 30 seconds. Tradier order POSTs are not
 retried on 5xx, so a paper close is not sent twice.
+
+An expired or invalid Tradier sandbox token (HTTP 401 or 403) does not fail
+the job. The guard logs that on the token-check step with fatal=0, prints a
+GitHub Actions warning, and stops only the Tradier calls. Network errors,
+Supabase errors, a missing token, and other bugs still fail the job.
 """
 
 from __future__ import annotations
@@ -48,6 +53,17 @@ _TRANSIENT_EXC = {
 _RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 # Cloudflare 52x is in this range. Sum is 26s, under the 30s budget.
 _STORAGE_BACKOFF = (2.0, 4.0, 8.0, 12.0)
+# Fixed text. The diagnostic line already carries the sanitized detail.
+TOKEN_WARNING = "::warning::Tradier sandbox token needs renewing"
+
+# Not an Exception: alerts, autostop, and scan catch Exception and would
+# otherwise keep calling Tradier (or sleep through the whole universe).
+
+class TradierAuthSkip(BaseException):
+    """Tradier rejected the sandbox token. Stop Tradier work and exit 0."""
+
+
+_auth = {"blocked": False, "status": 0, "warned": False}
 
 
 def sanitize(text: str) -> str:
@@ -106,6 +122,42 @@ def diagnostic_line(job: str, step: str, exc: BaseException, *, fatal: bool) -> 
 
 def emit(job: str, step: str, exc: BaseException, *, fatal: bool) -> None:
     print(diagnostic_line(job, step, exc, fatal=fatal), flush=True)
+
+
+def reset_tradier_auth() -> None:
+    """Clear the per-job Tradier auth flag. Called at the start of each job."""
+    _auth["blocked"] = False
+    _auth["status"] = 0
+    _auth["warned"] = False
+
+
+def tradier_auth_failure(exc: BaseException) -> bool:
+    """True only for a Tradier HTTP 401 or 403.
+
+    A missing token, a non-sandbox URL, Supabase (including HTTP 401), and
+    every other status stay fatal.
+    """
+    if isinstance(exc, TradierAuthSkip):
+        return True
+    text = str(exc)
+    if not re.search(r"HTTP (401|403)\b", text):
+        return False
+    low = text.lower()
+    if "almacén" in text or "almacen" in low:
+        return False
+    return "tradier" in low
+
+
+def warn_tradier_auth(job: str, exc: BaseException) -> None:
+    """One fatal=0 diagnostic plus one Actions warning. Further calls are no-ops."""
+    if _auth["warned"]:
+        return
+    _auth["warned"] = True
+    # The broker raises RuntimeError. Keep that name on the public line when
+    # the HTTP layer stopped the call before the broker could.
+    reported: BaseException = exc if type(exc) is RuntimeError else RuntimeError(str(exc))
+    emit(job, STEP_TOKEN, reported, fatal=False)
+    print(TOKEN_WARNING, flush=True)
 
 
 def classify(step: str, exc: BaseException) -> str:
@@ -199,6 +251,34 @@ def _transient_exception(method: str, exc: BaseException) -> bool:
     return type(exc).__name__ in _TRANSIENT_EXC
 
 
+def _is_tradier_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host == "tradier.com" or host.endswith(".tradier.com")
+
+
+def _tradier_path(url: str) -> str:
+    try:
+        path = urlsplit(url).path or "/"
+    except Exception:
+        path = "/"
+    if path.startswith("/v1/"):
+        path = path[3:]
+    path = re.sub(r"/accounts/[^/]+", "/accounts/[redacted]", path, flags=re.I)
+    return path or "/"
+
+
+def _tradier_auth_message(method: str, url: str, status: int) -> str:
+    return f"Tradier sandbox {method.upper()} {_tradier_path(url)} failed with HTTP {status}."
+
+
+def _tradier_auth_response(url: str, response: Any) -> bool:
+    status = getattr(response, "status_code", None)
+    return _is_tradier_url(url) and status in (401, 403)
+
+
 def _is_storage_url(url: str) -> bool:
     """Supabase PostgREST or Storage, including a custom domain.
 
@@ -247,15 +327,26 @@ def call_with_retries(
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], float] = time.time,
 ) -> Any:
-    """Call ``send`` until it returns a non-retryable response or attempts run out."""
+    """Call ``send`` until it returns a non-retryable response or attempts run out.
+
+    A Tradier HTTP 401 or 403 raises ``TradierAuthSkip`` on the first response
+    and does not call Tradier again in this job. Any other 401 is returned.
+    Supabase 5xx retries are unchanged.
+    """
     delay = 0.5
     last_response = None
     storage_try = 0
     attempt = 0
     while True:
+        if _auth["blocked"] and _is_tradier_url(url):
+            raise TradierAuthSkip(
+                _tradier_auth_message(method, url, int(_auth["status"] or 401))
+            )
         attempt += 1
         try:
             response = send()
+        except TradierAuthSkip:
+            raise
         except Exception as exc:
             if not _transient_exception(method, exc) or attempt >= attempts:
                 raise
@@ -267,6 +358,13 @@ def call_with_retries(
             sleep(_STORAGE_BACKOFF[storage_try])
             storage_try += 1
             continue
+        if _tradier_auth_response(url, response):
+            status = int(getattr(response, "status_code"))
+            _auth["blocked"] = True
+            _auth["status"] = status
+            # Do not return the body. It can echo the token, and the account
+            # id is in the path. Callers must not keep using Tradier.
+            raise TradierAuthSkip(_tradier_auth_message(method, url, status))
         if _retry_status(method, response) and attempt < attempts:
             sleep(_retry_after(response, delay, now))
             delay = min(delay * 2, _MAX_WAIT_SECONDS)
@@ -307,9 +405,11 @@ def _guard_sync(cloud_jobs: Any, job: str, state: dict, *, store_ready: bool) ->
             return original(broker)
         except Exception as exc:
             kind = classify(STEP_SYNC, exc)
-            # Auth and storage failures are fatal. A Tradier sync failure is
-            # non-fatal only when the hosted journal already answered, matching
-            # the dashboard (the stored positions can still be managed).
+            # Storage failures are fatal. A Tradier sync failure is non-fatal
+            # only when the hosted journal already answered, matching the
+            # dashboard (the stored positions can still be managed). HTTP
+            # 401/403 is re-raised so the job warns once and does not continue
+            # into quotes, orders, or the rest of the scan.
             if kind != STEP_SYNC or not store_ready:
                 state["step"] = kind
                 raise
@@ -320,6 +420,7 @@ def _guard_sync(cloud_jobs: Any, job: str, state: dict, *, store_ready: bool) ->
 
 
 def _execute(job: str, load_config: Callable, cloud_jobs: Any, storage: Any) -> int:
+    reset_tradier_auth()
     state = {"step": STEP_CONFIG}
     try:
         try:
@@ -340,7 +441,15 @@ def _execute(job: str, load_config: Callable, cloud_jobs: Any, storage: Any) -> 
             state["step"] = STEP_SYNC
         result = cloud_jobs.main([job])
         return int(result or 0)
+    except TradierAuthSkip as exc:
+        # Raised under the requests patch. Private job code catches Exception
+        # and would otherwise keep calling Tradier; this skips that work.
+        warn_tradier_auth(job, exc)
+        return 0
     except Exception as exc:
+        if tradier_auth_failure(exc):
+            warn_tradier_auth(job, exc)
+            return 0
         emit(job, classify(state["step"], exc), exc, fatal=True)
         return 1
 
