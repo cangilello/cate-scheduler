@@ -9,12 +9,15 @@ from scripts.cloud_job_guard import (
     STEP_STORAGE,
     STEP_SYNC,
     STEP_TOKEN,
+    TOKEN_WARNING,
+    TradierAuthSkip,
     _STORAGE_BACKOFF,
     call_with_retries,
     classify,
     diagnostic_line,
     execute,
     is_quota,
+    reset_tradier_auth,
     sanitize,
     _execute,
 )
@@ -103,6 +106,12 @@ class ClassifyTests(unittest.TestCase):
 
 
 class RetryTests(unittest.TestCase):
+    def setUp(self):
+        reset_tradier_auth()
+
+    def tearDown(self):
+        reset_tradier_auth()
+
     def test_quota_400_retries_then_raises_without_body_or_account(self):
         calls = {"n": 0}
         waits = []
@@ -177,9 +186,76 @@ class RetryTests(unittest.TestCase):
             calls["n"] += 1
             return _Response(401, "unauthorized")
 
-        response = call_with_retries(send, "GET", "https://sandbox.tradier.com/v1/user/profile", sleep=lambda _s: None)
+        response = call_with_retries(
+            send, "GET", "https://example.test/v1/user/profile", sleep=lambda _s: None
+        )
         self.assertEqual(response.status_code, 401)
         self.assertEqual(calls["n"], 1)
+
+    def test_supabase_401_is_returned(self):
+        calls = {"n": 0}
+
+        def send():
+            calls["n"] += 1
+            return _Response(401, "invalid jwt")
+
+        response = call_with_retries(
+            send,
+            "GET",
+            "https://abc.supabase.co/rest/v1/jarvis_files",
+            sleep=lambda _s: None,
+        )
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(calls["n"], 1)
+
+    def test_tradier_401_skips_later_calls_and_hides_secrets(self):
+        calls = {"n": 0}
+
+        def send():
+            calls["n"] += 1
+            return _Response(401, "unauthorized Bearer supersecrettoken")
+
+        with self.assertRaises(TradierAuthSkip) as caught:
+            call_with_retries(
+                send,
+                "GET",
+                "https://user:s3cret@sandbox.tradier.com/v1/accounts/VA12345678/orders?token=abcdef",
+                sleep=lambda _s: None,
+            )
+        self.assertEqual(calls["n"], 1)
+        text = str(caught.exception)
+        self.assertIn("HTTP 401", text)
+        self.assertIn("Tradier sandbox GET /accounts/[redacted]/orders", text)
+        self.assertNotIn("VA12345678", text)
+        self.assertNotIn("supersecrettoken", text)
+        self.assertNotIn("s3cret", text)
+        self.assertNotIn("abcdef", text)
+        with self.assertRaises(TradierAuthSkip):
+            call_with_retries(
+                send,
+                "GET",
+                "https://sandbox.tradier.com/v1/markets/quotes",
+                sleep=lambda _s: None,
+            )
+        self.assertEqual(calls["n"], 1)
+
+    def test_tradier_403_is_not_retried(self):
+        calls = {"n": 0}
+
+        def send():
+            calls["n"] += 1
+            return _Response(403, "forbidden")
+
+        with self.assertRaises(TradierAuthSkip) as caught:
+            call_with_retries(
+                send,
+                "POST",
+                "https://sandbox.tradier.com/v1/accounts/VA1/orders",
+                sleep=lambda _s: None,
+            )
+        self.assertEqual(calls["n"], 1)
+        self.assertIn("HTTP 403", str(caught.exception))
+        self.assertNotIn("VA1", str(caught.exception))
 
     def test_supabase_526_retries_reads_and_writes_under_30s(self):
         calls = {"n": 0}
@@ -296,6 +372,9 @@ def _mods(sync_error=None, config_error=None, store=None, after_sync=None):
 
 
 class ExecuteTests(unittest.TestCase):
+    def setUp(self):
+        reset_tradier_auth()
+
     def test_sync_quota_is_nonfatal_when_journal_is_up(self):
         load, jobs, storage = _mods(
             sync_error=RuntimeError("GET tradier /v1/user/profile failed with HTTP 400 (quota)."),
@@ -309,21 +388,150 @@ class ExecuteTests(unittest.TestCase):
         self.assertIn('step="Tradier sync"', buf.getvalue())
         self.assertEqual(storage.install().reads, 0)
 
-    def test_auth_failure_is_fatal(self):
+    def test_auth_failure_warns_and_skips_tradier_steps(self):
         load, jobs, storage = _mods(
-            sync_error=RuntimeError("Tradier sandbox GET /user/profile failed with HTTP 401."),
+            sync_error=RuntimeError(
+                "Tradier sandbox GET /accounts/VA12345678/orders failed with HTTP 401."
+            ),
             store=_Store(),
         )
         continued = {"yes": False}
-        jobs.main = lambda argv: (jobs._sync(object()), continued.__setitem__("yes", True), 0)[2]
+
+        def main(argv):
+            jobs._sync(object())
+            continued["yes"] = True
+            return 0
+
+        jobs.main = main
         buf = io.StringIO()
         with redirect_stdout(buf):
             code = _execute("autostop", load, jobs, storage)
-        self.assertEqual(code, 1)
+        text = buf.getvalue()
+        self.assertEqual(code, 0)
         self.assertFalse(continued["yes"])
-        self.assertIn('step="Tradier sandbox token check"', buf.getvalue())
+        self.assertIn('step="Tradier sandbox token check"', text)
+        self.assertIn("exc=RuntimeError", text)
+        self.assertIn("fatal=0", text)
+        self.assertIn("HTTP 401", text)
+        self.assertIn(TOKEN_WARNING, text)
+        self.assertNotIn("VA12345678", text)
+        self.assertNotIn("fatal=1", text)
+        self.assertNotIn("Traceback", text)
+        self.assertEqual(text.count("JARVIS_DIAG"), 1)
+        self.assertEqual(text.count(TOKEN_WARNING), 1)
+
+    def test_auth_403_warns_for_alerts_and_scan(self):
+        for job in ("alerts", "scan"):
+            reset_tradier_auth()
+            load, jobs, storage = _mods(
+                sync_error=RuntimeError(
+                    "Tradier API request to /markets/quotes failed with HTTP 403."
+                ),
+                store=_Store(),
+            )
+            continued = {"yes": False}
+
+            def main(argv, jobs=jobs, continued=continued):
+                jobs._sync(object())
+                continued["yes"] = True
+                return 0
+
+            jobs.main = main
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = _execute(job, load, jobs, storage)
+            text = buf.getvalue()
+            self.assertEqual(code, 0, job)
+            self.assertFalse(continued["yes"], job)
+            self.assertIn("fatal=0", text)
+            self.assertIn("HTTP 403", text)
+            self.assertIn(TOKEN_WARNING, text)
+            self.assertIn(f"job={job}", text)
+
+    def test_auth_skip_is_not_swallowed_by_except_exception(self):
+        load, jobs, storage = _mods(store=_Store())
+        continued = {"yes": False}
+
+        def main(argv):
+            try:
+                raise TradierAuthSkip(
+                    "Tradier sandbox GET /markets/quotes failed with HTTP 401."
+                )
+            except Exception:
+                continued["yes"] = True
+                return 0
+
+        jobs.main = main
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = _execute("alerts", load, jobs, storage)
+        self.assertEqual(code, 0)
+        self.assertFalse(continued["yes"])
+        self.assertIn("fatal=0", buf.getvalue())
+        self.assertIn(TOKEN_WARNING, buf.getvalue())
+
+    def test_network_and_code_errors_stay_fatal(self):
+        for exc in (ConnectionError("reset"), ValueError("bug")):
+            reset_tradier_auth()
+            load, jobs, storage = _mods(store=_Store())
+
+            def main(argv, exc=exc):
+                raise exc
+
+            jobs.main = main
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = _execute("scan", load, jobs, storage)
+            self.assertEqual(code, 1, type(exc).__name__)
+            self.assertIn("fatal=1", buf.getvalue())
+            self.assertNotIn(TOKEN_WARNING, buf.getvalue())
+
+    def test_http_layer_auth_skip_exits_0(self):
+        load, jobs, storage = _mods(store=_Store())
+
+        def main(argv):
+            raise TradierAuthSkip(
+                "Tradier sandbox GET /accounts/VA12345678/orders failed with HTTP 401."
+            )
+
+        jobs.main = main
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = _execute("scan", load, jobs, storage)
+        text = buf.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("exc=RuntimeError", text)
+        self.assertIn("fatal=0", text)
+        self.assertIn(TOKEN_WARNING, text)
+        self.assertNotIn("VA12345678", text)
+
+    def test_supabase_401_is_still_fatal(self):
+        load, jobs, storage = _mods(
+            sync_error=RuntimeError(
+                "No pude usar el almacén para data/paper_orders.csv (HTTP 401)."
+            ),
+            store=_Store(),
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = _execute("alerts", load, jobs, storage)
+        text = buf.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("fatal=1", text)
+        self.assertNotIn(TOKEN_WARNING, text)
+        self.assertIn('step="Supabase storage connect"', text)
+
+    def test_non_tradier_401_is_still_fatal(self):
+        load, jobs, storage = _mods(
+            sync_error=RuntimeError("upstream GET /v1/orders failed with HTTP 401."),
+            store=_Store(),
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = _execute("alerts", load, jobs, storage)
+        self.assertEqual(code, 1)
         self.assertIn("fatal=1", buf.getvalue())
-        self.assertNotIn("Traceback", buf.getvalue())
+        self.assertNotIn(TOKEN_WARNING, buf.getvalue())
 
     def test_journal_storage_failure_is_fatal(self):
         load, jobs, storage = _mods(
@@ -390,9 +598,15 @@ class WorkflowTests(unittest.TestCase):
             text = fh.read()
         self.assertIn("cloud_job_guard.py", text)
         self.assertIn("JARVIS_DIAG", text)
+        self.assertIn(TOKEN_WARNING, text)
+        self.assertEqual(text.count("grep -F '::warning::Tradier sandbox token needs renewing'"), 3)
         self.assertNotIn("python -m src.cloud_jobs", text)
         self.assertIn("group: jarvis-cloud\n", text)
         self.assertNotIn("${{ github.job }}", text)
+        self.assertNotRegex(text, r"(?m)^[ \t]*needs:")
+        self.assertNotIn("needs.", text)
+        for name in ("autostop:", "alerts:", "scan:"):
+            self.assertEqual(text.count(f"\n  {name}\n"), 1)
 
 
 if __name__ == "__main__":

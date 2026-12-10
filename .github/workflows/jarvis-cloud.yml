@@ -1,5 +1,6 @@
 # Public scheduler for cangilello/jarvis-options-trading (branch jarvis-original-con-clave).
-# Logs are public. The guard prints one JARVIS_DIAG line; everything else is discarded.
+# Logs are public. The guard prints one JARVIS_DIAG line and, when the Tradier
+# sandbox token is rejected, one ::warning:: line. Everything else is discarded.
 name: Jarvis cloud jobs
 
 on:
@@ -30,6 +31,8 @@ concurrency:
   group: jarvis-cloud
   cancel-in-progress: false
 
+# No `needs` between jobs. Each `if` is only that job's schedule or dispatch
+# gate, so a Tradier 401/403 (exit 0) cannot skip alerts, autostop, or scan.
 jobs:
   autostop:
     if: >-
@@ -51,13 +54,14 @@ jobs:
           python-version: "3.12"
       - working-directory: jarvis
         run: pip install -q -r requirements.txt > /dev/null 2>&1 || { echo "pip install failed"; exit 1; }
-      - name: Run autostop (public log is one sanitized line)
+      - name: Run autostop (public log is sanitized)
         working-directory: jarvis
         run: |
           set +e
           python "$GITHUB_WORKSPACE/scripts/cloud_job_guard.py" autostop >"$RUNNER_TEMP/cloud-job.out" 2>&1
           rc=$?
           grep -E '^JARVIS_DIAG ' "$RUNNER_TEMP/cloud-job.out" || true
+          grep -F '::warning::Tradier sandbox token needs renewing' "$RUNNER_TEMP/cloud-job.out" || true
           if [ "$rc" -eq 0 ]; then echo "autostop: SUCCESS"; else echo "autostop: FAILED (exit $rc)"; fi
           exit "$rc"
         env:
@@ -86,13 +90,14 @@ jobs:
           python-version: "3.12"
       - working-directory: jarvis
         run: pip install -q -r requirements.txt > /dev/null 2>&1 || { echo "pip install failed"; exit 1; }
-      - name: Run alerts (public log is one sanitized line)
+      - name: Run alerts (public log is sanitized)
         working-directory: jarvis
         run: |
           set +e
           python "$GITHUB_WORKSPACE/scripts/cloud_job_guard.py" alerts >"$RUNNER_TEMP/cloud-job.out" 2>&1
           rc=$?
           grep -E '^JARVIS_DIAG ' "$RUNNER_TEMP/cloud-job.out" || true
+          grep -F '::warning::Tradier sandbox token needs renewing' "$RUNNER_TEMP/cloud-job.out" || true
           if [ "$rc" -eq 0 ]; then echo "alerts: SUCCESS"; else echo "alerts: FAILED (exit $rc)"; fi
           exit "$rc"
         env:
@@ -130,13 +135,14 @@ jobs:
           python-version: "3.12"
       - working-directory: jarvis
         run: pip install -q -r requirements.txt > /dev/null 2>&1 || { echo "pip install failed"; exit 1; }
-      - name: Run scan (public log is one sanitized line)
+      - name: Run scan (public log is sanitized)
         working-directory: jarvis
         run: |
           set +e
           python "$GITHUB_WORKSPACE/scripts/cloud_job_guard.py" scan >"$RUNNER_TEMP/cloud-job.out" 2>&1
           rc=$?
           grep -E '^JARVIS_DIAG ' "$RUNNER_TEMP/cloud-job.out" || true
+          grep -F '::warning::Tradier sandbox token needs renewing' "$RUNNER_TEMP/cloud-job.out" || true
           if [ "$rc" -eq 0 ]; then echo "scan: SUCCESS"; else echo "scan: FAILED (exit $rc)"; fi
           exit "$rc"
         env:
