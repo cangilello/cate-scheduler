@@ -8,13 +8,17 @@ workflow prints only lines that start with JARVIS_DIAG and discards the rest.
 Retries cover transient network errors, HTTP 5xx, HTTP 429, and Tradier's
 sandbox quota response (HTTP 400 with a "Quota Violation" body, not 429).
 Supabase reads and writes also retry HTTP 500-599, including Cloudflare
-526, with a total backoff under 30 seconds. Tradier order POSTs are not
-retried on 5xx, so a paper close is not sent twice.
+526, with a total backoff under 30 seconds. Order POSTs are not retried on
+5xx, so a paper close is not sent twice.
 
-An expired or invalid Tradier sandbox token (HTTP 401 or 403) does not fail
-the job. The guard logs that on the token-check step with fatal=0, prints a
-GitHub Actions warning, and stops only the Tradier calls. Network errors,
-Supabase errors, a missing token, and other bugs still fail the job.
+An expired or invalid Tradier sandbox token, or rejected Alpaca paper keys
+(HTTP 401 or 403), does not fail the job. The guard logs that with fatal=0,
+prints one GitHub Actions warning, and stops only that broker's calls.
+Network errors, Supabase errors, a missing token, and other bugs still fail
+the job.
+
+``BROKER=alpaca|tradier`` selects the provider. When it is unset, Alpaca
+paper is used if both Alpaca keys are present, and Tradier otherwise.
 """
 
 from __future__ import annotations
@@ -29,14 +33,17 @@ from urllib.parse import urlsplit
 PREFIX = "JARVIS_DIAG"
 STEP_CONFIG = "config load"
 STEP_TOKEN = "Tradier sandbox token check"
+STEP_ALPACA = "Alpaca paper key check"
 STEP_STORAGE = "Supabase storage connect"
 STEP_SYNC = "Tradier sync"
-STEPS = (STEP_CONFIG, STEP_TOKEN, STEP_STORAGE, STEP_SYNC)
+STEPS = (STEP_CONFIG, STEP_TOKEN, STEP_ALPACA, STEP_STORAGE, STEP_SYNC)
 
 _ATTEMPTS = 4
 _MAX_WAIT_SECONDS = 20.0
 _SECRET_ENV = (
     "TRADIER_API_TOKEN",
+    "ALPACA_API_KEY_ID",
+    "ALPACA_API_SECRET_KEY",
     "SUPABASE_SECRET_KEY",
     "SUPABASE_SERVICE_ROLE_KEY",
     "ALERT_SMTP_PASSWORD",
@@ -55,6 +62,8 @@ _RETRY_STATUS = {408, 429, 500, 502, 503, 504}
 _STORAGE_BACKOFF = (2.0, 4.0, 8.0, 12.0)
 # Fixed text. The diagnostic line already carries the sanitized detail.
 TOKEN_WARNING = "::warning::Tradier sandbox token needs renewing"
+ALPACA_WARNING = "::warning::Alpaca paper keys need attention"
+_ALPACA = None
 
 # Not an Exception: alerts, autostop, and scan catch Exception and would
 # otherwise keep calling Tradier (or sleep through the whole universe).
@@ -80,6 +89,11 @@ def sanitize(text: str) -> str:
         cleaned,
     )
     cleaned = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [redacted]", cleaned)
+    cleaned = re.sub(
+        r"(?i)(APCA-API-(?:KEY-ID|SECRET-KEY)\s*[:=]\s*)\S+",
+        r"\1[redacted]",
+        cleaned,
+    )
     cleaned = re.sub(
         r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
         "[redacted]",
@@ -156,16 +170,27 @@ def warn_tradier_auth(job: str, exc: BaseException) -> None:
     # The broker raises RuntimeError. Keep that name on the public line when
     # the HTTP layer stopped the call before the broker could.
     reported: BaseException = exc if type(exc) is RuntimeError else RuntimeError(str(exc))
-    emit(job, STEP_TOKEN, reported, fatal=False)
-    print(TOKEN_WARNING, flush=True)
+    alpaca = alpaca_auth_failure(exc)
+    emit(job, STEP_ALPACA if alpaca else STEP_TOKEN, reported, fatal=False)
+    print(ALPACA_WARNING if alpaca else TOKEN_WARNING, flush=True)
 
 
 def classify(step: str, exc: BaseException) -> str:
-    """Map an exception onto one of the four public failure steps."""
+    """Map an exception onto one of the public failure steps."""
     text = str(exc)
     low = text.lower()
     if "almacén" in text or "almacen" in low:
         return STEP_STORAGE
+    alpaca_auth = "alpaca" in low and re.search(r"HTTP (401|403)\b", text)
+    if (
+        alpaca_auth
+        or "ALPACA_API_KEY_ID" in text
+        or "ALPACA_API_SECRET_KEY" in text
+        or "ALPACA_BASE_URL" in text
+        or "live alpaca" in low
+        or "could not resolve an alpaca" in low
+    ):
+        return STEP_ALPACA
     tokenish = (
         "TRADIER_API_TOKEN" in text
         or "could not resolve a sandbox account number" in low
@@ -208,6 +233,8 @@ def safe_target(method: str, url: str) -> str:
     path = re.sub(r"/accounts/[^/]+", "/accounts/[redacted]", path, flags=re.I)
     if "tradier" in host:
         service = "tradier"
+    elif "alpaca" in host:
+        service = "alpaca"
     elif "supabase" in host:
         service = "supabase"
     else:
@@ -274,9 +301,55 @@ def _tradier_auth_message(method: str, url: str, status: int) -> str:
     return f"Tradier sandbox {method.upper()} {_tradier_path(url)} failed with HTTP {status}."
 
 
-def _tradier_auth_response(url: str, response: Any) -> bool:
+def _is_alpaca_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host == "alpaca.markets" or host.endswith(".alpaca.markets")
+
+
+def alpaca_module() -> Any:
+    """The Alpaca adapter. Loaded by path so the guard can run as a script."""
+    global _ALPACA
+    if _ALPACA is not None:
+        return _ALPACA
+    import importlib
+
+    for name in ("scripts.alpaca_broker", "alpaca_broker"):
+        try:
+            _ALPACA = importlib.import_module(name)
+            return _ALPACA
+        except ModuleNotFoundError:
+            continue
+    raise ModuleNotFoundError("alpaca_broker")
+
+
+def alpaca_auth_failure(exc: BaseException) -> bool:
+    """True for an Alpaca HTTP 401 or 403, or ``AlpacaAuthSkip``."""
+    text = str(exc)
+    if "alpaca" in text.lower() and re.search(r"HTTP (401|403)\b", text):
+        return True
+    try:
+        return isinstance(exc, alpaca_module().AlpacaAuthSkip)
+    except ModuleNotFoundError:
+        return False
+
+
+def _broker_auth_response(url: str, response: Any) -> bool:
     status = getattr(response, "status_code", None)
-    return _is_tradier_url(url) and status in (401, 403)
+    if status not in (401, 403):
+        return False
+    return _is_tradier_url(url) or _is_alpaca_url(url)
+
+
+def _raise_broker_auth(method: str, url: str, status: int) -> None:
+    _auth["blocked"] = True
+    _auth["status"] = status
+    if _is_alpaca_url(url):
+        mod = alpaca_module()
+        raise mod.AlpacaAuthSkip(mod.alpaca_auth_message(method, url, status))
+    raise TradierAuthSkip(_tradier_auth_message(method, url, status))
 
 
 def _is_storage_url(url: str) -> bool:
@@ -329,8 +402,8 @@ def call_with_retries(
 ) -> Any:
     """Call ``send`` until it returns a non-retryable response or attempts run out.
 
-    A Tradier HTTP 401 or 403 raises ``TradierAuthSkip`` on the first response
-    and does not call Tradier again in this job. Any other 401 is returned.
+    A Tradier or Alpaca HTTP 401 or 403 raises on the first response and does
+    not call that broker again in this job. Any other 401 is returned.
     Supabase 5xx retries are unchanged.
     """
     delay = 0.5
@@ -338,10 +411,8 @@ def call_with_retries(
     storage_try = 0
     attempt = 0
     while True:
-        if _auth["blocked"] and _is_tradier_url(url):
-            raise TradierAuthSkip(
-                _tradier_auth_message(method, url, int(_auth["status"] or 401))
-            )
+        if _auth["blocked"] and (_is_tradier_url(url) or _is_alpaca_url(url)):
+            _raise_broker_auth(method, url, int(_auth["status"] or 401))
         attempt += 1
         try:
             response = send()
@@ -358,13 +429,10 @@ def call_with_retries(
             sleep(_STORAGE_BACKOFF[storage_try])
             storage_try += 1
             continue
-        if _tradier_auth_response(url, response):
-            status = int(getattr(response, "status_code"))
-            _auth["blocked"] = True
-            _auth["status"] = status
-            # Do not return the body. It can echo the token, and the account
-            # id is in the path. Callers must not keep using Tradier.
-            raise TradierAuthSkip(_tradier_auth_message(method, url, status))
+        if _broker_auth_response(url, response):
+            # Do not return the body. It can echo the token. Callers must
+            # not keep using the broker after a 401 or 403.
+            _raise_broker_auth(method, url, int(getattr(response, "status_code")))
         if _retry_status(method, response) and attempt < attempts:
             sleep(_retry_after(response, delay, now))
             delay = min(delay * 2, _MAX_WAIT_SECONDS)
@@ -424,6 +492,14 @@ def _execute(job: str, load_config: Callable, cloud_jobs: Any, storage: Any) -> 
     state = {"step": STEP_CONFIG}
     try:
         try:
+            if alpaca_module().selected_provider() == "alpaca":
+                # cloud_jobs.main calls its own load_config binding, and this
+                # function was given the Tradier loader. install() replaces both.
+                load_config = alpaca_module().install(cloud_jobs)
+        except Exception as exc:
+            state["step"] = classify(STEP_CONFIG, exc)
+            raise
+        try:
             load_config()
         except Exception as exc:
             state["step"] = classify(STEP_CONFIG, exc)
@@ -441,15 +517,16 @@ def _execute(job: str, load_config: Callable, cloud_jobs: Any, storage: Any) -> 
             state["step"] = STEP_SYNC
         result = cloud_jobs.main([job])
         return int(result or 0)
-    except TradierAuthSkip as exc:
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
         # Raised under the requests patch. Private job code catches Exception
-        # and would otherwise keep calling Tradier; this skips that work.
-        warn_tradier_auth(job, exc)
-        return 0
-    except Exception as exc:
-        if tradier_auth_failure(exc):
+        # and would otherwise keep calling the broker; this skips that work.
+        if tradier_auth_failure(exc) or alpaca_auth_failure(exc):
             warn_tradier_auth(job, exc)
             return 0
+        if not isinstance(exc, Exception):
+            raise
         emit(job, classify(state["step"], exc), exc, fatal=True)
         return 1
 

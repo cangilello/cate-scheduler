@@ -6,6 +6,8 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 
 from scripts.cloud_job_guard import (
+    ALPACA_WARNING,
+    STEP_ALPACA,
     STEP_STORAGE,
     STEP_SYNC,
     STEP_TOKEN,
@@ -21,6 +23,7 @@ from scripts.cloud_job_guard import (
     sanitize,
     _execute,
 )
+from scripts.alpaca_broker import AlpacaAuthSkip
 
 
 class _Response:
@@ -76,6 +79,21 @@ class SanitizeTests(unittest.TestCase):
         self.assertNotIn("sandbox-token-value-not-real", cleaned)
         self.assertIn("[redacted]", cleaned)
 
+    def test_alpaca_secret_and_header_are_not_repeated(self):
+        import os
+
+        os.environ["ALPACA_API_SECRET_KEY"] = "alpaca-secret-value-not-real"
+        try:
+            cleaned = sanitize(
+                "APCA-API-SECRET-KEY: alpaca-secret-value-not-real "
+                "APCA-API-KEY-ID=another-key"
+            )
+        finally:
+            del os.environ["ALPACA_API_SECRET_KEY"]
+        self.assertNotIn("alpaca-secret-value-not-real", cleaned)
+        self.assertNotIn("another-key", cleaned)
+        self.assertIn("[redacted]", cleaned)
+
 
 class ClassifyTests(unittest.TestCase):
     def test_steps(self):
@@ -101,6 +119,18 @@ class ClassifyTests(unittest.TestCase):
         )
         self.assertEqual(
             classify(STEP_SYNC, RuntimeError("GET tradier /v1/user/profile failed with HTTP 400 (quota).")),
+            STEP_SYNC,
+        )
+        self.assertEqual(
+            classify(STEP_SYNC, RuntimeError("Alpaca paper GET /v2/account failed with HTTP 401.")),
+            STEP_ALPACA,
+        )
+        self.assertEqual(
+            classify("config load", RuntimeError("ALPACA_API_KEY_ID and ALPACA_API_SECRET_KEY are not set.")),
+            STEP_ALPACA,
+        )
+        self.assertEqual(
+            classify(STEP_SYNC, RuntimeError("Alpaca paper GET /v2/orders failed with HTTP 500.")),
             STEP_SYNC,
         )
 
@@ -238,6 +268,75 @@ class RetryTests(unittest.TestCase):
                 sleep=lambda _s: None,
             )
         self.assertEqual(calls["n"], 1)
+
+    def test_alpaca_401_skips_later_calls_and_hides_the_body(self):
+        calls = {"n": 0}
+
+        def send():
+            calls["n"] += 1
+            return _Response(401, "unauthorized APCA-API-SECRET-KEY supersecrettoken")
+
+        with self.assertRaises(AlpacaAuthSkip) as caught:
+            call_with_retries(
+                send,
+                "GET",
+                "https://paper-api.alpaca.markets/v2/account",
+                sleep=lambda _s: None,
+            )
+        self.assertEqual(calls["n"], 1)
+        text = str(caught.exception)
+        self.assertIn("HTTP 401", text)
+        self.assertIn("Alpaca paper GET /v2/account", text)
+        self.assertNotIn("supersecrettoken", text)
+        with self.assertRaises(AlpacaAuthSkip):
+            call_with_retries(
+                send,
+                "GET",
+                "https://data.alpaca.markets/v1beta1/options/snapshots/SPY",
+                sleep=lambda _s: None,
+            )
+        self.assertEqual(calls["n"], 1)
+
+        supabase = {"n": 0}
+
+        def supabase_send():
+            supabase["n"] += 1
+            return _Response(200, "[]")
+
+        ok = call_with_retries(
+            supabase_send,
+            "GET",
+            "https://abc.supabase.co/rest/v1/jarvis_files",
+            sleep=lambda _s: None,
+        )
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(supabase["n"], 1)
+
+    def test_alpaca_403_and_post_5xx_are_not_retried(self):
+        calls = {"n": 0}
+
+        def send():
+            calls["n"] += 1
+            return _Response(403, "forbidden")
+
+        with self.assertRaises(AlpacaAuthSkip) as caught:
+            call_with_retries(
+                send,
+                "POST",
+                "https://paper-api.alpaca.markets/v2/orders",
+                sleep=lambda _s: None,
+            )
+        self.assertEqual(calls["n"], 1)
+        self.assertIn("HTTP 403", str(caught.exception))
+
+        reset_tradier_auth()
+        once = call_with_retries(
+            lambda: _Response(503, "no"),
+            "POST",
+            "https://paper-api.alpaca.markets/v2/orders",
+            sleep=lambda _s: None,
+        )
+        self.assertEqual(once.status_code, 503)
 
     def test_tradier_403_is_not_retried(self):
         calls = {"n": 0}
@@ -577,6 +676,122 @@ class ExecuteTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("fatal=1", buf.getvalue())
 
+    def test_alpaca_auth_failure_warns_and_skips_later_steps(self):
+        load, jobs, storage = _mods(
+            sync_error=RuntimeError("Alpaca paper GET /v2/orders failed with HTTP 403."),
+            store=_Store(),
+        )
+        continued = {"yes": False}
+
+        def main(argv):
+            jobs._sync(object())
+            continued["yes"] = True
+            return 0
+
+        jobs.main = main
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = _execute("alerts", load, jobs, storage)
+        text = buf.getvalue()
+        self.assertEqual(code, 0)
+        self.assertFalse(continued["yes"])
+        self.assertIn('step="Alpaca paper key check"', text)
+        self.assertIn("fatal=0", text)
+        self.assertIn("HTTP 403", text)
+        self.assertIn(ALPACA_WARNING, text)
+        self.assertNotIn(TOKEN_WARNING, text)
+        self.assertNotIn("fatal=1", text)
+        self.assertEqual(text.count("JARVIS_DIAG"), 1)
+
+    def test_alpaca_auth_skip_exits_0(self):
+        load, jobs, storage = _mods(store=_Store())
+
+        def main(argv):
+            raise AlpacaAuthSkip("Alpaca paper GET /v2/positions failed with HTTP 401.")
+
+        jobs.main = main
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = _execute("scan", load, jobs, storage)
+        text = buf.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("exc=RuntimeError", text)
+        self.assertIn("fatal=0", text)
+        self.assertIn(ALPACA_WARNING, text)
+
+    def test_alpaca_http_500_sync_stays_nonfatal_when_journal_is_up(self):
+        load, jobs, storage = _mods(
+            sync_error=RuntimeError("Alpaca paper GET /v2/orders failed with HTTP 500."),
+            store=_Store(),
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = _execute("autostop", load, jobs, storage)
+        text = buf.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("fatal=0", text)
+        self.assertIn('step="Tradier sync"', text)
+        self.assertNotIn(ALPACA_WARNING, text)
+
+    def test_missing_alpaca_keys_are_fatal(self):
+        import os
+
+        os.environ["BROKER"] = "alpaca"
+        os.environ.pop("ALPACA_API_KEY_ID", None)
+        os.environ.pop("ALPACA_API_SECRET_KEY", None)
+        try:
+            load, jobs, storage = _mods(store=_Store())
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = _execute("alerts", load, jobs, storage)
+        finally:
+            del os.environ["BROKER"]
+        text = buf.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn('step="Alpaca paper key check"', text)
+        self.assertIn("fatal=1", text)
+        self.assertNotIn(ALPACA_WARNING, text)
+
+    def test_alpaca_provider_replaces_the_tradier_loader(self):
+        import os
+
+        import scripts.alpaca_broker as alpaca
+        import scripts.cloud_job_guard as guard
+
+        os.environ["BROKER"] = "alpaca"
+        called = {"install": 0, "tradier": 0}
+
+        def install(cloud_jobs):
+            called["install"] += 1
+
+            def load_config():
+                return SimpleNamespace(base_url="https://paper-api.alpaca.markets")
+
+            cloud_jobs.load_config = load_config
+            return load_config
+
+        real = alpaca.install
+        alpaca.install = install
+        guard._ALPACA = None
+        try:
+            def tradier_load():
+                called["tradier"] += 1
+                raise RuntimeError("TRADIER_API_TOKEN is not set.")
+
+            load, jobs, storage = _mods(store=_Store())
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = _execute("alerts", tradier_load, jobs, storage)
+            self.assertEqual(code, 0)
+            self.assertEqual(called["install"], 1)
+            self.assertEqual(called["tradier"], 0)
+            self.assertEqual(jobs.load_config().base_url, "https://paper-api.alpaca.markets")
+            self.assertNotIn("JARVIS_DIAG", buf.getvalue())
+        finally:
+            alpaca.install = real
+            guard._ALPACA = None
+            del os.environ["BROKER"]
+
     def test_unknown_job(self):
         self.assertEqual(execute("trade"), 2)
 
@@ -599,7 +814,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("cloud_job_guard.py", text)
         self.assertIn("JARVIS_DIAG", text)
         self.assertIn(TOKEN_WARNING, text)
+        self.assertIn(ALPACA_WARNING, text)
         self.assertEqual(text.count("grep -F '::warning::Tradier sandbox token needs renewing'"), 3)
+        self.assertEqual(text.count("grep -F '::warning::Alpaca paper keys need attention'"), 3)
+        for name in (
+            "BROKER:",
+            "ALPACA_API_KEY_ID:",
+            "ALPACA_API_SECRET_KEY:",
+            "ALPACA_BASE_URL:",
+            "TRADIER_API_TOKEN:",
+        ):
+            self.assertEqual(text.count(name), 3, name)
+        self.assertNotIn("ALPACA_ALLOW_LIVE:", text)
+        self.assertNotIn("api.alpaca.markets", text)
         self.assertNotIn("python -m src.cloud_jobs", text)
         self.assertIn("group: jarvis-cloud\n", text)
         self.assertNotIn("${{ github.job }}", text)

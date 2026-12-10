@@ -1,6 +1,11 @@
 # Public scheduler for cangilello/jarvis-options-trading (branch jarvis-original-con-clave).
 # Logs are public. The guard prints one JARVIS_DIAG line and, when the Tradier
-# sandbox token is rejected, one ::warning:: line. Everything else is discarded.
+# sandbox token or the Alpaca paper keys are rejected, one ::warning:: line.
+# Everything else is discarded.
+# BROKER=alpaca|tradier selects the provider. Leave it empty to use Alpaca
+# paper when both Alpaca keys are set, and Tradier otherwise. ALPACA_BASE_URL
+# defaults to the paper API. A live Alpaca URL is rejected unless the job
+# environment also has ALPACA_ALLOW_LIVE=1, which this workflow does not set.
 name: Jarvis cloud jobs
 
 on:
@@ -32,7 +37,7 @@ concurrency:
   cancel-in-progress: false
 
 # No `needs` between jobs. Each `if` is only that job's schedule or dispatch
-# gate, so a Tradier 401/403 (exit 0) cannot skip alerts, autostop, or scan.
+# gate, so a Tradier or Alpaca 401/403 (exit 0) cannot skip alerts, autostop, or scan.
 jobs:
   autostop:
     if: >-
@@ -62,11 +67,16 @@ jobs:
           rc=$?
           grep -E '^JARVIS_DIAG ' "$RUNNER_TEMP/cloud-job.out" || true
           grep -F '::warning::Tradier sandbox token needs renewing' "$RUNNER_TEMP/cloud-job.out" || true
+          grep -F '::warning::Alpaca paper keys need attention' "$RUNNER_TEMP/cloud-job.out" || true
           if [ "$rc" -eq 0 ]; then echo "autostop: SUCCESS"; else echo "autostop: FAILED (exit $rc)"; fi
           exit "$rc"
         env:
+          BROKER: ${{ secrets.BROKER }}
           TRADIER_API_TOKEN: ${{ secrets.TRADIER_API_TOKEN }}
           TRADIER_BASE_URL: ${{ secrets.TRADIER_BASE_URL }}
+          ALPACA_API_KEY_ID: ${{ secrets.ALPACA_API_KEY_ID }}
+          ALPACA_API_SECRET_KEY: ${{ secrets.ALPACA_API_SECRET_KEY }}
+          ALPACA_BASE_URL: ${{ secrets.ALPACA_BASE_URL }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
 
@@ -98,11 +108,16 @@ jobs:
           rc=$?
           grep -E '^JARVIS_DIAG ' "$RUNNER_TEMP/cloud-job.out" || true
           grep -F '::warning::Tradier sandbox token needs renewing' "$RUNNER_TEMP/cloud-job.out" || true
+          grep -F '::warning::Alpaca paper keys need attention' "$RUNNER_TEMP/cloud-job.out" || true
           if [ "$rc" -eq 0 ]; then echo "alerts: SUCCESS"; else echo "alerts: FAILED (exit $rc)"; fi
           exit "$rc"
         env:
+          BROKER: ${{ secrets.BROKER }}
           TRADIER_API_TOKEN: ${{ secrets.TRADIER_API_TOKEN }}
           TRADIER_BASE_URL: ${{ secrets.TRADIER_BASE_URL }}
+          ALPACA_API_KEY_ID: ${{ secrets.ALPACA_API_KEY_ID }}
+          ALPACA_API_SECRET_KEY: ${{ secrets.ALPACA_API_SECRET_KEY }}
+          ALPACA_BASE_URL: ${{ secrets.ALPACA_BASE_URL }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           ALERT_EMAIL_TO: ${{ secrets.ALERT_EMAIL_TO }}
@@ -143,10 +158,15 @@ jobs:
           rc=$?
           grep -E '^JARVIS_DIAG ' "$RUNNER_TEMP/cloud-job.out" || true
           grep -F '::warning::Tradier sandbox token needs renewing' "$RUNNER_TEMP/cloud-job.out" || true
+          grep -F '::warning::Alpaca paper keys need attention' "$RUNNER_TEMP/cloud-job.out" || true
           if [ "$rc" -eq 0 ]; then echo "scan: SUCCESS"; else echo "scan: FAILED (exit $rc)"; fi
           exit "$rc"
         env:
+          BROKER: ${{ secrets.BROKER }}
           TRADIER_API_TOKEN: ${{ secrets.TRADIER_API_TOKEN }}
           TRADIER_BASE_URL: ${{ secrets.TRADIER_BASE_URL }}
+          ALPACA_API_KEY_ID: ${{ secrets.ALPACA_API_KEY_ID }}
+          ALPACA_API_SECRET_KEY: ${{ secrets.ALPACA_API_SECRET_KEY }}
+          ALPACA_BASE_URL: ${{ secrets.ALPACA_BASE_URL }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
